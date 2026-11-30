@@ -1526,9 +1526,14 @@ class _DialpadScreenState extends State<DialpadScreen>
   }
 
   Future<void> _logout() async {
+    await _sip.logoutUser();
     await FcmService().removeTokenFromBackend();
     _sip.disconnect();
     await _sip.clearCredentials();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('token');
+    await prefs.remove('savedUsername');
+    await prefs.remove('savedPassword');
     if (!mounted) return;
     Navigator.of(
       context,
@@ -1548,11 +1553,7 @@ class _DialpadScreenState extends State<DialpadScreen>
       if (mounted) setState(() {});
     } else {
       log('[DIALPAD] Auto-login failed, clearing session and falling back to logout...');
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.remove('token');
-      await prefs.remove('savedUsername');
-      await prefs.remove('savedPassword');
-      _logout();
+      await _logout();
     }
   }
 

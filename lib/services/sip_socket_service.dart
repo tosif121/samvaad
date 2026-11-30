@@ -2397,6 +2397,29 @@ class SipSocketService implements sip.SipUaHelperListener {
     }
   }
 
+  /// Notifies the backend that the agent has logged out so `userlivestatus`
+  /// is marked `UNAVAILABLE` immediately and subsequent logins are not blocked.
+  Future<void> logoutUser() async {
+    try {
+      final apiUser = UserData.userId().isNotEmpty
+          ? UserData.userId()
+          : await _resolveApiUsername();
+      if (apiUser.isEmpty) return;
+      _log('Logging out user $apiUser...');
+      final headers = await _getAuthHeaders();
+      final response = await http
+          .post(
+            Uri.parse('https://app.samvaad.io/user/logoutuser:$apiUser'),
+            headers: headers,
+            body: jsonEncode({}),
+          )
+          .timeout(const Duration(seconds: 5));
+      _log('/user/logoutuser response (${response.statusCode}): ${response.body}');
+    } catch (e) {
+      _log('Error in /user/logoutuser: $e');
+    }
+  }
+
   Timer? _heartbeatTimer;
 
   /// SIP MESSAGE heartbeat mirroring the webphone's useJssip.js (`sendMessage('heartbeat')`).
