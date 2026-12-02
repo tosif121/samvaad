@@ -3,12 +3,15 @@ import 'package:flutter/material.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:device_info_plus/device_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'ringtone_service.dart';
 
 class OemOptimizationService {
   static final OemOptimizationService _instance =
       OemOptimizationService._internal();
   factory OemOptimizationService() => _instance;
   OemOptimizationService._internal();
+
+  static bool _promptedThisSession = false;
 
   /// Requests standard notification permissions (Android 13+ / iOS).
   Future<bool> requestNotificationPermission() async {
@@ -31,6 +34,46 @@ class OemOptimizationService {
     return true;
   }
 
+  /// Checks whether Android 14+ full-screen intent is permitted for lock-screen calls.
+  Future<bool> canUseFullScreenIntent() =>
+      RingtoneService().canUseFullScreenIntent();
+
+  /// Opens Android's Full-Screen Notifications permission screen for this app.
+  Future<void> openFullScreenIntentSettings() =>
+      RingtoneService().openFullScreenIntentSettings();
+
+  /// Requests Display Over Other Apps permission if not granted.
+  Future<bool> requestSystemAlertWindow() async {
+    if (!Platform.isAndroid) return true;
+    if (!await Permission.systemAlertWindow.isGranted) {
+      final result = await Permission.systemAlertWindow.request();
+      return result.isGranted;
+    }
+    return true;
+  }
+
+  /// Returns a snapshot of all Android background/lock-screen call permissions.
+  Future<Map<String, bool>> getBackgroundHealth() async {
+    if (!Platform.isAndroid) {
+      return {
+        'notification': true,
+        'fullScreenIntent': true,
+        'systemAlertWindow': true,
+        'batteryUnrestricted': true,
+      };
+    }
+    final notif = await Permission.notification.isGranted;
+    final fsi = await RingtoneService().canUseFullScreenIntent();
+    final overlay = await Permission.systemAlertWindow.isGranted;
+    final battery = await RingtoneService().isIgnoringBatteryOptimizations();
+    return {
+      'notification': notif,
+      'fullScreenIntent': fsi,
+      'systemAlertWindow': overlay,
+      'batteryUnrestricted': battery,
+    };
+  }
+
   /// Returns the device manufacturer string in lowercase.
   Future<String> getDeviceManufacturer() async {
     if (!Platform.isAndroid) return '';
@@ -42,12 +85,16 @@ class OemOptimizationService {
     }
   }
 
-  /// Checks whether autostart guidance should be shown to the user.
+  /// Checks whether autostart / lock-screen guidance should be shown to the user.
   Future<bool> shouldShowOemGuidance() async {
     if (!Platform.isAndroid) return false;
     final prefs = await SharedPreferences.getInstance();
-    final alreadyPrompted = prefs.getBool('oem_autostart_prompted') ?? false;
+    final alreadyPrompted = prefs.getBool('oem_autostart_prompted_v2') ?? false;
     if (alreadyPrompted) return false;
+
+    final health = await getBackgroundHealth();
+    final anyMissing = health.values.any((ok) => !ok);
+    if (anyMissing) return true;
 
     final manufacturer = await getDeviceManufacturer();
     final oemBrands = [
@@ -62,6 +109,7 @@ class OemOptimizationService {
       'huawei',
       'honor',
       'motorola',
+      'samsung',
     ];
     return oemBrands.any((brand) => manufacturer.contains(brand));
   }
@@ -69,7 +117,7 @@ class OemOptimizationService {
   /// Marks that the guidance dialog was shown.
   Future<void> markOemGuidancePrompted() async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool('oem_autostart_prompted', true);
+    await prefs.setBool('oem_autostart_prompted_v2', true);
   }
 
   /// Opens the device app settings.
@@ -77,19 +125,50 @@ class OemOptimizationService {
     await openAppSettings();
   }
 
-  /// Prompts for permissions and shows OEM autostart guidance dialog if needed.
+  /// Prompts ONCE on first setup for notification / battery / lock-screen
+  /// permissions. Subsequent checks can be triggered manually from Settings.
   Future<void> checkAndShowOemGuidanceDialog(BuildContext context) async {
-    if (!context.mounted) return;
+    if (!context.mounted || _promptedThisSession) return;
+    _promptedThisSession = true;
+
+    final prefs = await SharedPreferences.getInstance();
+    final alreadyPrompted = prefs.getBool('oem_autostart_prompted_v2') ?? false;
+    if (alreadyPrompted) return;
+
+    // Mark prompted upfront so OS permission dialogs pausing/resuming the
+    // activity never re-trigger this prompt in a loop.
+    await markOemGuidancePrompted();
 
     // 1. Request Notification Permission
     await requestNotificationPermission();
 
-    // 2. Request Battery Optimization Exemption
-    await requestIgnoreBatteryOptimization();
+    // 2. Request Battery Optimization Exemption (once)
+    if (!(await RingtoneService().isIgnoringBatteryOptimizations())) {
+      await requestIgnoreBatteryOptimization();
+    }
 
-    // 3. Check if OEM autostart guidance should be shown
-    if (await shouldShowOemGuidance()) {
-      final manufacturer = await getDeviceManufacturer();
+    // 3. Check if lock-screen / OEM autostart guidance should be shown
+    final health = await getBackgroundHealth();
+    final needsFullScreen = !(health['fullScreenIntent'] ?? true);
+    final anyMissing = health.values.any((ok) => !ok);
+    final manufacturer = await getDeviceManufacturer();
+    final oemBrands = [
+      'xiaomi',
+      'redmi',
+      'poco',
+      'oppo',
+      'realme',
+      'vivo',
+      'iqoo',
+      'oneplus',
+      'huawei',
+      'honor',
+      'motorola',
+      'samsung',
+    ];
+    final isOem = oemBrands.any((brand) => manufacturer.contains(brand));
+
+    if (anyMissing || isOem) {
       final brandName = _formatBrandName(manufacturer);
       if (!context.mounted) return;
 
@@ -110,9 +189,9 @@ class OemOptimizationService {
               const SizedBox(width: 10),
               Expanded(
                 child: Text(
-                  'Background Calls ($brandName)',
+                  'Background & Lock-Screen Calls ($brandName)',
                   style: const TextStyle(
-                    fontSize: 18,
+                    fontSize: 17,
                     fontWeight: FontWeight.bold,
                   ),
                 ),
@@ -124,40 +203,59 @@ class OemOptimizationService {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                'To receive incoming call notifications reliably on $brandName phones when your app is closed:',
+                'To receive incoming call alerts reliably on $brandName phones when the app is minimized or the screen is locked:',
                 style: TextStyle(fontSize: 14, color: Colors.grey.shade800),
               ),
               const SizedBox(height: 14),
+              if (needsFullScreen)
+                _buildStepItem(
+                  '1. Allow "Full-screen notifications" for lock-screen calls.',
+                ),
               _buildStepItem(
-                '1. Enable "Autostart / Background Run" in Settings.',
+                '${needsFullScreen ? 2 : 1}. Set Battery Saver to "Unrestricted / No Restrictions".',
               ),
-              _buildStepItem('2. Set Battery Saver to "No Restrictions".'),
-              _buildStepItem('3. Allow Display over other apps / Pop-ups.'),
+              _buildStepItem(
+                '${needsFullScreen ? 3 : 2}. Allow "Display over other apps" & Autostart.',
+              ),
             ],
           ),
           actions: [
             TextButton(
-              onPressed: () async {
-                await markOemGuidancePrompted();
+              onPressed: () {
                 if (ctx.mounted) Navigator.of(ctx).pop();
               },
               child: const Text('Later', style: TextStyle(color: Colors.grey)),
             ),
-            ElevatedButton(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFF4299EB),
-                foregroundColor: Colors.white,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(12),
+            if (needsFullScreen)
+              ElevatedButton(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF4299EB),
+                  foregroundColor: Colors.white,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(12),
+                  ),
                 ),
+                onPressed: () async {
+                  if (ctx.mounted) Navigator.of(ctx).pop();
+                  await openFullScreenIntentSettings();
+                },
+                child: const Text('Allow Lock-Screen Calls'),
+              )
+            else
+              ElevatedButton(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF4299EB),
+                  foregroundColor: Colors.white,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                ),
+                onPressed: () async {
+                  if (ctx.mounted) Navigator.of(ctx).pop();
+                  await openSettings();
+                },
+                child: const Text('Open Settings'),
               ),
-              onPressed: () async {
-                await markOemGuidancePrompted();
-                if (ctx.mounted) Navigator.of(ctx).pop();
-                await openSettings();
-              },
-              child: const Text('Open Settings'),
-            ),
           ],
         ),
       );

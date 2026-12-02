@@ -22,6 +22,7 @@ enum SipEvent {
   registered,
   registrationFailed,
   incomingCall,
+  queueCallCancelled,
   callAnswered,
   callEnded,
   callFailed,
@@ -71,6 +72,8 @@ class SipSocketService implements sip.SipUaHelperListener {
   bool _hasTransfer = false;
   String _agentStatus = '';
   String _lastQueueCallers = '';
+  String _activeQueueRingCaller = '';
+  final Map<String, DateTime> _recentlyEndedCallers = {};
   String _lastFollowUpsJson = '';
   String _bridgeID = '';
   String _incomingChannelId = '';
@@ -95,6 +98,7 @@ class SipSocketService implements sip.SipUaHelperListener {
   String get agentStatus => _agentStatus;
   String get bridgeID => _bridgeID;
   String get incomingChannelId => _incomingChannelId;
+  String get activeQueueRingCaller => _activeQueueRingCaller;
   List<dynamic> get missedCalls => _missedCalls;
   List<dynamic> get followUps => _followUps;
   List<dynamic> get breakOptions =>
@@ -119,6 +123,24 @@ class SipSocketService implements sip.SipUaHelperListener {
   bool _callEndedHandled = false;
   bool _isAnswering = false;
   bool shouldAutoAnswerNextCall = false;
+  Timer? _autoAnswerTimer;
+
+  void _armAutoAnswer() {
+    _autoAnswerTimer?.cancel();
+    shouldAutoAnswerNextCall = true;
+    _autoAnswerTimer = Timer(const Duration(seconds: 15), () {
+      if (shouldAutoAnswerNextCall) {
+        shouldAutoAnswerNextCall = false;
+        _log('Auto-answer latch timed out after 15s');
+      }
+    });
+  }
+
+  void _disarmAutoAnswer() {
+    _autoAnswerTimer?.cancel();
+    _autoAnswerTimer = null;
+    shouldAutoAnswerNextCall = false;
+  }
 
   // Set when a call arrives via FCM/VoIP push before the real SIP INVITE
   // has been received. Used to bind the native call UI (already showing)
@@ -149,6 +171,7 @@ class SipSocketService implements sip.SipUaHelperListener {
     _helper.addSipUaHelperListener(this);
     _platform.setMethodCallHandler(_handleNativeMethodCall);
     RingtoneService().onNativeEndCall = endCall;
+    RingtoneService().onNativeRejectCall = rejectCall;
   }
 
   void _log(String msg, {Object? data}) {
@@ -403,6 +426,11 @@ class SipSocketService implements sip.SipUaHelperListener {
         _isRegistered = true;
         _log('SIP REGISTERED');
         _emit(SipEvent.registered);
+        unawaited(
+          RingtoneService().startOnlineService(
+            username: _credentials?.username ?? 'Agent',
+          ),
+        );
         unawaited(sendUserReady());
         unawaited(FcmService().sendTokenToBackend());
         _startHeartbeatTimer();
@@ -782,12 +810,36 @@ class SipSocketService implements sip.SipUaHelperListener {
   /// emitted. Callers should never emit their own callEnded/callFailed
   /// event after calling this — this is the only place that does so, to
   /// avoid emitting both events for the same call.
+  void _markCallerRecentlyEnded(String number) {
+    final clean = UserData.cleanPhoneNumber(number);
+    if (clean.isEmpty) return;
+    _recentlyEndedCallers[clean] = DateTime.now();
+  }
+
+  bool _wasCallerRecentlyEnded(String number) {
+    final clean = UserData.cleanPhoneNumber(number);
+    if (clean.isEmpty) return false;
+    final now = DateTime.now();
+    _recentlyEndedCallers.removeWhere(
+      (_, at) => now.difference(at) > const Duration(seconds: 15),
+    );
+    return _recentlyEndedCallers.containsKey(clean);
+  }
+
   void _finishCall({String? emitFailedReason}) {
+    final prevNumber = _incomingNumber;
     if (_callEndedHandled) return;
     _callEndedHandled = true;
     _isAnswering = false;
 
     _callState = CallState.idle;
+    _activeQueueRingCaller = '';
+    if (prevNumber.isNotEmpty) {
+      _markCallerRecentlyEnded(prevNumber);
+    }
+
+    RingtoneService().stopRinging();
+    unawaited(RingtoneService().stopIncomingCallService());
 
     if (emitFailedReason != null) {
       _emit(SipEvent.callFailed, data: {'reason': emitFailedReason});
@@ -1629,7 +1681,7 @@ class SipSocketService implements sip.SipUaHelperListener {
       final cleanNum = receiver.replaceAll('+', '').trim();
       if (cleanNum.isEmpty) return false;
       _log('Calling back missed caller $cleanNum...');
-      shouldAutoAnswerNextCall = true;
+      _armAutoAnswer();
       final headers = await _getAuthHeaders();
       final response = await http
           .post(
@@ -1649,10 +1701,10 @@ class SipSocketService implements sip.SipUaHelperListener {
         }
         return true;
       }
-      shouldAutoAnswerNextCall = false;
+      _disarmAutoAnswer();
       ToastService.show('Failed to dial missed call');
     } catch (e) {
-      shouldAutoAnswerNextCall = false;
+      _disarmAutoAnswer();
       _log('Error calling /dialmissedcall: $e');
       ToastService.show('Failed to dial missed call');
     }
@@ -1845,15 +1897,34 @@ class SipSocketService implements sip.SipUaHelperListener {
           final caller =
               first is Map ? (first['Caller'] ?? '').toString() : '';
 
+          if (_activeQueueRingCaller.isNotEmpty &&
+              UserData.cleanPhoneNumber(_activeQueueRingCaller) !=
+                  UserData.cleanPhoneNumber(caller) &&
+              !hasRealActiveCall &&
+              _callState == CallState.idle) {
+            _log(
+              '[CALL_QUEUE] Queued caller $_activeQueueRingCaller left queue — stopping ring',
+            );
+            _activeQueueRingCaller = '';
+            _incomingChannelId = '';
+            RingtoneService().stopRinging();
+            unawaited(RingtoneService().stopIncomingCallService());
+            _emit(SipEvent.queueCallCancelled);
+          }
+
           final inProtectedPhase = _agentStatus == 'Disposition' ||
               isPostCallFlowActive ||
               _callState != CallState.idle ||
               hasRealActiveCall;
 
-          if (!inProtectedPhase && changed && caller.isNotEmpty) {
+          if (!inProtectedPhase &&
+              changed &&
+              caller.isNotEmpty &&
+              !_wasCallerRecentlyEnded(caller)) {
             _incomingChannelId = first is Map
                 ? (first['channelID'] ?? '').toString()
                 : '';
+            _activeQueueRingCaller = caller;
             _log(
               'Queue ring for caller $caller '
               '(channelId: $_incomingChannelId, campaign: $queueCampaign)',
@@ -1871,11 +1942,31 @@ class SipSocketService implements sip.SipUaHelperListener {
             );
           }
         } else {
+          if (_activeQueueRingCaller.isNotEmpty &&
+              !hasRealActiveCall &&
+              _callState == CallState.idle) {
+            _activeQueueRingCaller = '';
+            _incomingChannelId = '';
+            RingtoneService().stopRinging();
+            unawaited(RingtoneService().stopIncomingCallService());
+            _emit(SipEvent.queueCallCancelled);
+          }
           _log(
             '[CALL_QUEUE] Campaign mismatch — user: $userCampaign, '
             'queue: $queueCampaign — skipping ring',
           );
         }
+      } else if (_activeQueueRingCaller.isNotEmpty &&
+          !hasRealActiveCall &&
+          _callState == CallState.idle) {
+        _log(
+          '[CALL_QUEUE] Queue is now empty (was ringing $_activeQueueRingCaller) — stopping ring',
+        );
+        _activeQueueRingCaller = '';
+        _incomingChannelId = '';
+        RingtoneService().stopRinging();
+        unawaited(RingtoneService().stopIncomingCallService());
+        _emit(SipEvent.queueCallCancelled);
       }
     }
 
@@ -2594,7 +2685,7 @@ class SipSocketService implements sip.SipUaHelperListener {
       unawaited(clearRejectedCallFromAgent(cleanNum));
 
       // Mark auto-answer flag BEFORE hitting /dialnumber so incoming SIP INVITE is answered in 0ms
-      shouldAutoAnswerNextCall = true;
+      _armAutoAnswer();
 
       final headers = await _getAuthHeaders(includeXUserId: true);
       _log('Initiating REST /dialnumber to $cleanNum for $username...');
@@ -2649,10 +2740,10 @@ class SipSocketService implements sip.SipUaHelperListener {
         }
         return true;
       } else {
-        shouldAutoAnswerNextCall = false;
+        _disarmAutoAnswer();
       }
     } catch (e) {
-      shouldAutoAnswerNextCall = false;
+      _disarmAutoAnswer();
       _log('Error calling /dialnumber: $e');
       ToastService.show('Failed to place call');
     }
@@ -2694,7 +2785,14 @@ class SipSocketService implements sip.SipUaHelperListener {
     final call = _activeCall;
     final numToClear = (incomingNumber != null && incomingNumber.isNotEmpty)
         ? incomingNumber
-        : _incomingNumber;
+        : (_incomingNumber.isNotEmpty ? _incomingNumber : _activeQueueRingCaller);
+
+    RingtoneService().stopRinging();
+    unawaited(RingtoneService().stopIncomingCallService());
+
+    if (numToClear.isNotEmpty) {
+      _markCallerRecentlyEnded(numToClear);
+    }
 
     if (call != null) {
       try {
@@ -2719,7 +2817,12 @@ class SipSocketService implements sip.SipUaHelperListener {
       unawaited(clearRejectedCallFromAgent(numToClear));
     }
 
+    final hadQueueRing = _activeQueueRingCaller.isNotEmpty && call == null;
+    _activeQueueRingCaller = '';
     _incomingChannelId = '';
+    if (hadQueueRing) {
+      _emit(SipEvent.queueCallCancelled);
+    }
     _finishCall(emitFailedReason: 'rejected');
   }
 
@@ -2809,6 +2912,7 @@ class SipSocketService implements sip.SipUaHelperListener {
   void disconnect() {
     _log('disconnect() called', data: StackTrace.current.toString());
     _stopHeartbeatTimer();
+    _disarmAutoAnswer();
     _reconnectTimer?.cancel();
     _intentionalDisconnect = true;
     _reconnectEnabled = false;

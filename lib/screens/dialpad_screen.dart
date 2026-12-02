@@ -13,6 +13,7 @@ import '../models/call_log_entry.dart';
 import '../services/call_log_service.dart';
 import '../services/sip_socket_service.dart';
 import '../services/ringtone_service.dart';
+import '../services/oem_optimization_service.dart';
 import '../services/user_data.dart';
 import '../ui/theme.dart';
 import '../ui/tokens.dart';
@@ -83,6 +84,7 @@ class _DialpadScreenState extends State<DialpadScreen>
   String? _lastHandledNumber;
   DateTime? _lastHandledAt;
   final Map<String, DateTime> _recentlyRejected = {};
+  int _incomingDialogEpoch = 0;
 
   CallLogDirection? _lastCallDirection;
   Map<String, dynamic>? _lastContactData;
@@ -149,6 +151,7 @@ class _DialpadScreenState extends State<DialpadScreen>
   final Map<String, String> _dialingCallbackByPhone = {};
   final Set<String> _completingCallbacks = {};
   final Set<String> _activeCallbackIds = {};
+  Map<String, bool> _bgHealth = const {};
 
   Future<void> _initRenderers() async {
     await _localRenderer.initialize();
@@ -160,6 +163,11 @@ class _DialpadScreenState extends State<DialpadScreen>
     super.initState();
     _initRenderers();
     WidgetsBinding.instance.addObserver(this);
+    RingtoneService().onIncomingPushIntent = (number, callerName) {
+      if (mounted) {
+        unawaited(_handleIncomingPushCall(number, callerName));
+      }
+    };
     _initSip();
     _callLog.load();
     _loadUsername();
@@ -170,6 +178,56 @@ class _DialpadScreenState extends State<DialpadScreen>
         _phoneFocusNode.unfocus();
       }
     });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      unawaited(_bootstrapBackgroundAndPushState());
+    });
+  }
+
+  Future<void> _bootstrapBackgroundAndPushState() async {
+    await _refreshBackgroundHealth();
+    final pending = await RingtoneService().consumePendingIncomingCall();
+    if (pending != null && mounted) {
+      await _handleIncomingPushCall(
+        pending['number'] ?? '',
+        pending['callerName'] ?? '',
+      );
+      return;
+    }
+    if (mounted) {
+      await OemOptimizationService().checkAndShowOemGuidanceDialog(context);
+      await _refreshBackgroundHealth();
+    }
+  }
+
+  Future<void> _refreshBackgroundHealth() async {
+    final health = await OemOptimizationService().getBackgroundHealth();
+    if (mounted) {
+      setState(() => _bgHealth = health);
+    }
+  }
+
+  Future<void> _handleIncomingPushCall(String rawNumber, String callerName) async {
+    final cleanNumber = UserData.cleanPhoneNumber(
+      rawNumber.isNotEmpty ? rawNumber : callerName,
+    );
+    if (cleanNumber.isEmpty) return;
+
+    final inProtectedPhase = _isOnCall ||
+        _isShowingIncomingDialog ||
+        _dispositionShowing ||
+        _sip.isPostCallFlowActive ||
+        _pendingPostCall != null ||
+        _currentBreak != null;
+    if (inProtectedPhase) {
+      debugLog('[DIALPAD] Ignoring push incoming call $cleanNumber in protected phase');
+      return;
+    }
+
+    debugLog('[DIALPAD] Handling incoming push call for $cleanNumber');
+    if (!_sip.isRegistered) {
+      unawaited(_sip.connect());
+    }
+    await _showIncomingCall(cleanNumber);
   }
 
   Future<void> _loadUserConfig() async {
@@ -210,54 +268,81 @@ class _DialpadScreenState extends State<DialpadScreen>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _appLifecycleState = state;
     if (state == AppLifecycleState.resumed) {
-      unawaited(RingtoneService().clearNotification());
-      try {
-        FlutterLocalNotificationsPlugin().cancelAll();
-      } catch (_) {}
+      unawaited(_onAppResumed());
+    }
+  }
 
-      if (!_sip.isRegistered) {
-        _sip.connect();
-      }
+  Future<void> _onAppResumed() async {
+    await _refreshBackgroundHealth();
+    unawaited(RingtoneService().stopIncomingCallService());
+    try {
+      await FlutterLocalNotificationsPlugin().cancel(0);
+    } catch (_) {}
 
-      // If call ended while app was minimized and disposition hasn't started yet
-      final pending = _pendingPostCall;
-      if (pending != null && !_dispositionShowing) {
-        unawaited(
-          _runPostCallFlow(
-            bridgeId: pending['bridgeId'] ?? '',
-            number: pending['number'] ?? '',
-          ).whenComplete(() {
-            _pendingPostCall = null;
-            if (mounted) {
-              if (UserData.isAutoDialActive() && _autoDialFromLeads) {
-                setState(() => _tabIndex = 2);
-              }
-              unawaited(_autoDialNextLead());
+    final pendingPush = await RingtoneService().consumePendingIncomingCall();
+    if (pendingPush != null && mounted) {
+      await _handleIncomingPushCall(
+        pendingPush['number'] ?? '',
+        pendingPush['callerName'] ?? '',
+      );
+      return;
+    }
+
+    if (!_sip.isRegistered) {
+      unawaited(_sip.connect());
+    } else if (!_isOnCall) {
+      unawaited(
+        RingtoneService().startOnlineService(
+          username: _sip.credentials?.username ?? 'Agent',
+        ),
+      );
+    }
+
+    // If call ended while app was minimized and disposition hasn't started yet
+    final pending = _pendingPostCall;
+    if (pending != null && !_dispositionShowing) {
+      unawaited(
+        _runPostCallFlow(
+          bridgeId: pending['bridgeId'] ?? '',
+          number: pending['number'] ?? '',
+        ).whenComplete(() {
+          _pendingPostCall = null;
+          if (mounted) {
+            if (UserData.isAutoDialActive() && _autoDialFromLeads) {
+              setState(() => _tabIndex = 2);
             }
-          }),
-        );
-      }
+            unawaited(_autoDialNextLead());
+          }
+        }),
+      );
+    }
 
-      final recentlyHandledSameNumber =
-          _lastHandledNumber != null &&
-          _lastHandledNumber == _sip.incomingNumber &&
-          _lastHandledAt != null &&
-          DateTime.now().difference(_lastHandledAt!) <
-              const Duration(seconds: 3);
+    final ringingNumber = _sip.incomingNumber.isNotEmpty
+        ? _sip.incomingNumber
+        : _sip.activeQueueRingCaller;
+    final hasRingingCall = _sip.callState == CallState.ringing ||
+        _sip.activeQueueRingCaller.isNotEmpty;
 
-      final inProtectedPhase = _dispositionShowing ||
-          _sip.agentStatus == 'Disposition' ||
-          _sip.isPostCallFlowActive ||
-          _pendingPostCall != null;
+    final recentlyHandledSameNumber =
+        _lastHandledNumber != null &&
+        _lastHandledNumber == ringingNumber &&
+        _lastHandledAt != null &&
+        DateTime.now().difference(_lastHandledAt!) <
+            const Duration(seconds: 3);
 
-      if (_sip.callState == CallState.ringing &&
-          !_isShowingIncomingDialog &&
-          !_isOnCall &&
-          !inProtectedPhase &&
-          !recentlyHandledSameNumber &&
-          _sip.isRegistered) {
-        _showIncomingCall(_sip.incomingNumber);
-      }
+    final inProtectedPhase = _dispositionShowing ||
+        _sip.agentStatus == 'Disposition' ||
+        _sip.isPostCallFlowActive ||
+        _pendingPostCall != null;
+
+    if (hasRingingCall &&
+        ringingNumber.isNotEmpty &&
+        !_isShowingIncomingDialog &&
+        !_isOnCall &&
+        !inProtectedPhase &&
+        !recentlyHandledSameNumber &&
+        _sip.isRegistered) {
+      unawaited(_showIncomingCall(ringingNumber));
     }
   }
 
@@ -276,6 +361,7 @@ class _DialpadScreenState extends State<DialpadScreen>
 
   @override
   void dispose() {
+    RingtoneService().onIncomingPushIntent = null;
     _localRenderer.dispose();
     _remoteRenderer.dispose();
     WidgetsBinding.instance.removeObserver(this);
@@ -396,6 +482,7 @@ class _DialpadScreenState extends State<DialpadScreen>
               importance: Importance.max,
               priority: Priority.high,
               fullScreenIntent: true,
+              visibility: NotificationVisibility.public,
               category: AndroidNotificationCategory.call,
               playSound: true,
             );
@@ -457,8 +544,37 @@ class _DialpadScreenState extends State<DialpadScreen>
           }
           break;
 
+        case 'queueCallCancelled':
+          _incomingDialogEpoch++;
+          if (_isShowingIncomingDialog && mounted) {
+            try {
+              final nav = Navigator.of(context, rootNavigator: true);
+              if (nav.canPop()) {
+                nav.pop('call_cancelled');
+              }
+            } catch (_) {}
+            _isShowingIncomingDialog = false;
+          }
+          if (!_isOnCall && !_callWasAnswered && _activeLogEntry != null) {
+            final cancelledNum = _activeLogEntry!.number;
+            if (cancelledNum.isNotEmpty) {
+              _recentlyRejected[cancelledNum] = DateTime.now();
+            }
+            try {
+              await _finalizeActiveCall();
+            } catch (_) {}
+          }
+          RingtoneService().stopRinging();
+          await RingtoneService().stopIncomingCallService();
+          try {
+            await FlutterLocalNotificationsPlugin().cancel(0);
+          } catch (_) {}
+          if (mounted) setState(() {});
+          break;
+
         case 'callEnded':
         case 'callFailed':
+          _incomingDialogEpoch++;
           if (_isShowingIncomingDialog && mounted) {
             try {
               final nav = Navigator.of(context, rootNavigator: true);
@@ -493,6 +609,9 @@ class _DialpadScreenState extends State<DialpadScreen>
               ? endedNumber
               : _activeCallNumber;
           _lastHandledAt = DateTime.now();
+          if (!wasAnswered && endedNumber.isNotEmpty) {
+            _recentlyRejected[endedNumber] = DateTime.now();
+          }
           _activeCallNumber = '';
           _callBridgeId = '';
           _dialingCallbackByPhone.remove(
@@ -666,9 +785,19 @@ class _DialpadScreenState extends State<DialpadScreen>
       await _sip.rejectCall();
       return;
     }
+    final epochAtStart = ++_incomingDialogEpoch;
     _isShowingIncomingDialog = true;
-    RingtoneService().cleanupForegroundService();
+    RingtoneService().stopIncomingCallService();
     await Future.delayed(const Duration(milliseconds: 200));
+    if (!mounted ||
+        epochAtStart != _incomingDialogEpoch ||
+        !_isShowingIncomingDialog ||
+        _isOnCall ||
+        _currentBreak != null) {
+      _isShowingIncomingDialog = false;
+      RingtoneService().stopRinging();
+      return;
+    }
     RingtoneService().startRinging();
     RingtoneService().clearNotification();
 
@@ -3415,6 +3544,9 @@ class _DialpadScreenState extends State<DialpadScreen>
         const SectionHeader('Auto-Dial Settings'),
         _buildAutoDialCard(cs),
         const SizedBox(height: AppSpacing.lg),
+        const SectionHeader('Background & Lock-Screen Alerts'),
+        _buildBackgroundHealthCard(cs),
+        const SizedBox(height: AppSpacing.lg),
         const SectionHeader('Account'),
         _buildAccountCard(cs),
         const SizedBox(height: AppSpacing.lg),
@@ -3868,6 +4000,102 @@ class _DialpadScreenState extends State<DialpadScreen>
   // ---------------------------------------------------------------------
   // Appearance
   // ---------------------------------------------------------------------
+
+  Widget _buildBackgroundHealthCard(ColorScheme cs) {
+    final oem = OemOptimizationService();
+    final notifOk = _bgHealth['notification'] ?? true;
+    final fsiOk = _bgHealth['fullScreenIntent'] ?? true;
+    final overlayOk = _bgHealth['systemAlertWindow'] ?? true;
+    final batteryOk = _bgHealth['batteryUnrestricted'] ?? true;
+
+    Widget row({
+      required IconData icon,
+      required String title,
+      required String subtitle,
+      required bool ok,
+      required Future<void> Function() onTap,
+    }) {
+      return ListTile(
+        dense: true,
+        leading: Icon(
+          icon,
+          color: ok ? Colors.green : Colors.orange,
+        ),
+        title: Text(
+          title,
+          style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
+        ),
+        subtitle: Text(
+          subtitle,
+          style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+        ),
+        trailing: ok
+            ? const Icon(Icons.check_circle_rounded, color: Colors.green, size: 20)
+            : TextButton(
+                onPressed: () async {
+                  await onTap();
+                  await _refreshBackgroundHealth();
+                },
+                child: const Text('Fix'),
+              ),
+        onTap: ok
+            ? null
+            : () async {
+                await onTap();
+                await _refreshBackgroundHealth();
+              },
+      );
+    }
+
+    return Container(
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerLow,
+        borderRadius: BorderRadius.circular(AppRadii.lg),
+        border: Border.all(color: cs.outline.withValues(alpha: 0.2)),
+      ),
+      child: Column(
+        children: [
+          row(
+            icon: Icons.notifications_active_outlined,
+            title: 'Call Notifications',
+            subtitle: notifOk ? 'Enabled' : 'Required to ring in background',
+            ok: notifOk,
+            onTap: oem.requestNotificationPermission,
+          ),
+          const Divider(height: 1),
+          row(
+            icon: Icons.screen_lock_portrait_outlined,
+            title: 'Lock-Screen Full-Screen Alerts',
+            subtitle: fsiOk
+                ? 'Allowed on lock screen'
+                : 'Enable to wake & show calls on lock screen',
+            ok: fsiOk,
+            onTap: oem.openFullScreenIntentSettings,
+          ),
+          const Divider(height: 1),
+          row(
+            icon: Icons.layers_outlined,
+            title: 'Display Over Other Apps',
+            subtitle: overlayOk
+                ? 'Allowed'
+                : 'Helps open incoming calls over other apps',
+            ok: overlayOk,
+            onTap: oem.requestSystemAlertWindow,
+          ),
+          const Divider(height: 1),
+          row(
+            icon: Icons.battery_charging_full_outlined,
+            title: 'Unrestricted Battery',
+            subtitle: batteryOk
+                ? 'Not restricted in background'
+                : 'Prevent Android from stopping calls in background',
+            ok: batteryOk,
+            onTap: oem.requestIgnoreBatteryOptimization,
+          ),
+        ],
+      ),
+    );
+  }
 
   Widget _buildAccountCard(ColorScheme cs) {
     final campaign = UserData.campaignName();

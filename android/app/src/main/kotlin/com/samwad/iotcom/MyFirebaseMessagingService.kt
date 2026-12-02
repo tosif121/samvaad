@@ -2,18 +2,22 @@ package com.samwad.iotcom
 
 import android.content.Intent
 import android.util.Log
-import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
+import io.flutter.plugins.firebase.messaging.FlutterFirebaseMessagingService
 
-class MyFirebaseMessagingService : FirebaseMessagingService() {
+class MyFirebaseMessagingService : FlutterFirebaseMessagingService() {
 
     override fun onMessageReceived(message: RemoteMessage) {
         super.onMessageReceived(message)
-        Log.d(TAG, "Message received: ${message.messageId}")
+        Log.d(TAG, "Message received: ${message.messageId}, data=${message.data}")
 
         val type = message.data["type"]
         val notificationType = message.data["notification_type"]
-        val isCallMessage = type == "incomingCall" || type == "incoming_call" || type == "call" || notificationType == "call" || message.notification != null
+        val isCallMessage = type == "incomingCall" ||
+            type == "incoming_call" ||
+            type == "call" ||
+            notificationType == "call" ||
+            message.notification != null
 
         if (isCallMessage) {
             if (MainActivity.isInForeground) {
@@ -29,10 +33,10 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
         val callerName = message.data["callerName"] ?: message.data["title"] ?: "Unknown Caller"
         val callerNumber = message.data["callerNumber"] ?: message.data["body"] ?: ""
 
-        // Start foreground service (works on stricter OEMs with persistent state)
+        // Start foreground service (shows high-priority full-screen + heads-up notification & wakes lock screen)
         IncomingCallService.start(this, callerName, callerNumber)
 
-        // Also try direct activity start (fastest path, uses FCM whitelist)
+        // Also try direct activity start (succeeds when SYSTEM_ALERT_WINDOW is granted or FCM whitelisted)
         try {
             val intent = Intent(this, MainActivity::class.java).apply {
                 addFlags(

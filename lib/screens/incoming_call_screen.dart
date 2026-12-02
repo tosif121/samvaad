@@ -43,7 +43,9 @@ class _IncomingCallScreenState extends State<IncomingCallScreen>
       try {
         final type = event['event'] as String;
 
-        if (type == 'callEnded' || type == 'callFailed') {
+        if (type == 'callEnded' ||
+            type == 'callFailed' ||
+            type == 'queueCallCancelled') {
           _dismissed = true;
           _onDismiss();
           RingtoneService().stopRinging();

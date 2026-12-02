@@ -15,6 +15,8 @@ class RingtoneService {
   Timer? _fallbackTimer;
   static bool _channelCreated = false;
   VoidCallback? onNativeEndCall;
+  VoidCallback? onNativeRejectCall;
+  void Function(String number, String callerName)? onIncomingPushIntent;
 
   void _initMethodCallHandler() {
     if (!kIsWeb && Platform.isAndroid) {
@@ -22,6 +24,19 @@ class RingtoneService {
         if (call.method == 'nativeEndCall') {
           debugPrint('[RingtoneService] Received nativeEndCall from notification');
           onNativeEndCall?.call();
+        } else if (call.method == 'nativeRejectCall') {
+          debugPrint('[RingtoneService] Received nativeRejectCall from notification');
+          onNativeRejectCall?.call();
+        } else if (call.method == 'onIncomingPushIntent') {
+          final args = call.arguments;
+          if (args is Map) {
+            final number = (args['number'] ?? '').toString();
+            final callerName = (args['callerName'] ?? '').toString();
+            debugPrint('[RingtoneService] Received onIncomingPushIntent: $number ($callerName)');
+            if (number.isNotEmpty) {
+              onIncomingPushIntent?.call(number, callerName);
+            }
+          }
         }
         return null;
       });
@@ -158,13 +173,64 @@ class RingtoneService {
   }
 
   Future<void> cleanupForegroundService() async {
-    await stopCallForeground();
+    await stopIncomingCallService();
+  }
+
+  /// Stops only the incoming-call heads-up notification & service (IDs 1001/1002)
+  /// without killing the persistent [CallForegroundService] online keep-alive.
+  Future<void> stopIncomingCallService() async {
     if (!kIsWeb && Platform.isAndroid) {
       try {
-        await _channel.invokeMethod('cleanupForeground');
+        await _channel.invokeMethod('stopIncomingCallService');
       } catch (e) {
-        debugPrint('Error cleaning up foreground service: $e');
+        debugPrint('Error stopping IncomingCallService: $e');
       }
+    }
+  }
+
+  /// Consumes and returns any pending incoming push call payload saved on launch.
+  Future<Map<String, String>?> consumePendingIncomingCall() async {
+    if (kIsWeb || !Platform.isAndroid) return null;
+    try {
+      final raw = await _channel.invokeMethod<dynamic>('getPendingIncomingCall');
+      if (raw is Map) {
+        final number = (raw['number'] ?? '').toString();
+        final callerName = (raw['callerName'] ?? '').toString();
+        if (number.isNotEmpty) {
+          return {'number': number, 'callerName': callerName};
+        }
+      }
+    } catch (e) {
+      debugPrint('Error reading pending incoming call: $e');
+    }
+    return null;
+  }
+
+  Future<bool> canUseFullScreenIntent() async {
+    if (kIsWeb || !Platform.isAndroid) return true;
+    try {
+      return await _channel.invokeMethod<bool>('canUseFullScreenIntent') ?? true;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  Future<void> openFullScreenIntentSettings() async {
+    if (kIsWeb || !Platform.isAndroid) return;
+    try {
+      await _channel.invokeMethod('openFullScreenIntentSettings');
+    } catch (e) {
+      debugPrint('Error opening full-screen intent settings: $e');
+    }
+  }
+
+  Future<bool> isIgnoringBatteryOptimizations() async {
+    if (kIsWeb || !Platform.isAndroid) return true;
+    try {
+      return await _channel.invokeMethod<bool>('isIgnoringBatteryOptimizations') ??
+          true;
+    } catch (_) {
+      return true;
     }
   }
 }

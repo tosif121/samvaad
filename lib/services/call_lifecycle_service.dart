@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 import 'package:audio_session/audio_session.dart';
 import 'package:samvaad/services/ringtone_service.dart';
+import 'package:samvaad/services/sip_socket_service.dart';
 
 class CallLifecycleService with WidgetsBindingObserver {
   static final CallLifecycleService _instance =
@@ -86,8 +87,16 @@ class CallLifecycleService with WidgetsBindingObserver {
       _log('Failed to disable wakelock: $e');
     }
     try {
-      await RingtoneService().stopCallForeground();
-      await RingtoneService().clearNotification();
+      final sip = SipSocketService();
+      if (sip.hasCredentials && sip.isRegistered) {
+        await RingtoneService().stopIncomingCallService();
+        await RingtoneService().startOnlineService(
+          username: sip.credentials?.username ?? 'Agent',
+        );
+      } else {
+        await RingtoneService().stopCallForeground();
+        await RingtoneService().clearNotification();
+      }
     } catch (e) {
       _log('Failed to stop call foreground service / clear notifications: $e');
     }

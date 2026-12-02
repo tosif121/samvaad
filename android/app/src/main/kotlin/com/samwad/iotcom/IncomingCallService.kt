@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -30,6 +31,13 @@ class IncomingCallService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_DECLINE_CALL) {
+            Log.d(TAG, "User declined call from incoming notification")
+            MainActivity.rejectCallFromNative()
+            stopSelfAndNotifications()
+            return START_NOT_STICKY
+        }
+
         val rawCallerName = intent?.getStringExtra("caller_name") ?: "Unknown Caller"
         val rawCallerNumber = intent?.getStringExtra("fcm_number") ?: ""
         val callerName = cleanNumber(rawCallerName)
@@ -38,16 +46,43 @@ class IncomingCallService : Service() {
         Log.d(TAG, "IncomingCallService started for $callerName ($callerNumber)")
 
         // 1. MUST call startForeground() first, within the system's ~5s deadline.
-        //    Without it the app crashes with ForegroundServiceDidNotStartInTimeException.
-        startForeground(NOTIFICATION_ID, createForegroundNotification())
+        val fgNotification = createForegroundNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                startForeground(NOTIFICATION_ID, fgNotification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            } catch (e: Exception) {
+                Log.e(TAG, "Error starting foreground with DATA_SYNC: $e")
+                startForeground(NOTIFICATION_ID, fgNotification)
+            }
+        } else {
+            startForeground(NOTIFICATION_ID, fgNotification)
+        }
 
-        // 2. Show high-priority heads-up incoming call notification banner
+        // 2. Show high-priority heads-up / full-screen incoming call notification (no action buttons; tapping/FSI opens app)
         showIncomingCallNotification(callerName, callerNumber)
 
-        // 3. Wake device screen if locked
+        // 3. Wake device screen if locked and open MainActivity immediately when allowed
         wakeDevice()
+        openApp(callerNumber, callerName)
 
         return START_NOT_STICKY
+    }
+
+    private fun stopSelfAndNotifications() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+            val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            notificationManager.cancel(CALL_NOTIFICATION_ID)
+            notificationManager.cancel(NOTIFICATION_ID)
+        } catch (e: Exception) {
+            Log.e(TAG, "Error stopping IncomingCallService notifications: $e")
+        }
+        stopSelf()
     }
 
     @Suppress("DEPRECATION")
@@ -91,7 +126,7 @@ class IncomingCallService : Service() {
     }
 
     private fun showIncomingCallNotification(callerName: String, callerNumber: String) {
-        val channelId = "incoming_call_channel"
+        val channelId = "incoming_call_channel_v2"
         val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
 
@@ -107,7 +142,7 @@ class IncomingCallService : Service() {
                 NotificationManager.IMPORTANCE_HIGH
             ).apply {
                 description = "Notifications for incoming calls"
-                setSound(null, null)
+                setSound(ringtoneUri, audioAttributes)
                 enableVibration(true)
                 vibrationPattern = longArrayOf(0, 1000, 1000, 1000, 1000)
                 enableLights(true)
@@ -117,12 +152,13 @@ class IncomingCallService : Service() {
             notificationManager.createNotificationChannel(channel)
         }
 
+        val displayNumber = if (callerNumber.isNotEmpty()) callerNumber else callerName
         val intent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or
                     Intent.FLAG_ACTIVITY_CLEAR_TOP or
                     Intent.FLAG_ACTIVITY_SINGLE_TOP or
                     Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
-            putExtra("fcm_number", callerNumber)
+            putExtra("fcm_number", displayNumber)
             putExtra("caller_name", callerName)
         }
 
@@ -132,21 +168,27 @@ class IncomingCallService : Service() {
                     PendingIntent.FLAG_IMMUTABLE
         )
 
+        val callerDisplay = when {
+            callerNumber.isNotEmpty() && callerName.isNotEmpty() && callerName != callerNumber ->
+                "$callerName ($callerNumber)"
+            callerNumber.isNotEmpty() -> callerNumber
+            else -> callerName
+        }
+
         val notification = NotificationCompat.Builder(this, channelId)
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setSmallIcon(android.R.drawable.sym_call_incoming)
             .setContentTitle("Incoming Call")
-            .setContentText("Call from $callerName")
+            .setContentText("Call from $callerDisplay")
             .setContentIntent(pendingIntent)
             .setSound(ringtoneUri)
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setFullScreenIntent(pendingIntent, true)
-            .addAction(android.R.drawable.ic_menu_call, "Answer Call", pendingIntent)
-            .setOngoing(true)
             .build()
 
-        notificationManager.notify(1001, notification)
+        notificationManager.notify(CALL_NOTIFICATION_ID, notification)
     }
 
     @Suppress("DEPRECATION")
@@ -190,7 +232,9 @@ class IncomingCallService : Service() {
 
     companion object {
         private const val TAG = "IncomingCallService"
+        private const val CALL_NOTIFICATION_ID = 1001
         private const val NOTIFICATION_ID = 1002
+        const val ACTION_DECLINE_CALL = "com.samwad.iotcom.action.DECLINE_CALL"
 
         fun start(context: Context, callerName: String, callerNumber: String) {
             try {
@@ -207,7 +251,7 @@ class IncomingCallService : Service() {
         fun stop(context: Context) {
             try {
                 val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                notificationManager.cancel(1001)
+                notificationManager.cancel(CALL_NOTIFICATION_ID)
                 notificationManager.cancel(NOTIFICATION_ID)
                 val intent = Intent(context, IncomingCallService::class.java)
                 context.stopService(intent)
