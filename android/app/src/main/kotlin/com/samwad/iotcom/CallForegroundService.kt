@@ -71,14 +71,26 @@ class CallForegroundService : Service() {
 
                 showOnlineNotification(username)
                 acquireLocks()
-                return START_STICKY
+                return START_NOT_STICKY
             }
 
             else -> {
                 showOnlineNotification(lastUsername)
                 acquireLocks()
-                return START_STICKY
+                return START_NOT_STICKY
             }
+        }
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        if (currentMode != MODE_CALL) {
+            Log.d(TAG, "App task removed from recents — stopping online keep-alive and switching to FCM push")
+            MainActivity.appTaskRemovedFromNative()
+            currentMode = MODE_NONE
+            releaseLocks()
+            stopForegroundSafely()
+            stopSelf()
         }
     }
 

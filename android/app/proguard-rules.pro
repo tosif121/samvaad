@@ -1,9 +1,13 @@
 -keep class com.samwad.iotcom.** { *; }
 -keep class com.hiennv.flutter_callkit_incoming.** { *; }
+-keep class com.dexterous.flutterlocalnotifications.** { *; }
 -keep class org.webrtc.** { *; }
 -keep class com.cloudwebrtc.** { *; }
--keep class com.google.firebase.** { *; }
--keep class io.flutter.** { *; }
+-keep class io.flutter.app.** { *; }
+-keep class io.flutter.plugin.** { *; }
+-keep class io.flutter.util.** { *; }
+-keep class io.flutter.view.** { *; }
+-keep class io.flutter.embedding.** { *; }
 -dontwarn com.google.firebase.**
 -dontwarn org.webrtc.**
 -dontwarn com.cloudwebrtc.**

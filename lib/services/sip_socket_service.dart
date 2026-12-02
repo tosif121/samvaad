@@ -172,6 +172,7 @@ class SipSocketService implements sip.SipUaHelperListener {
     _platform.setMethodCallHandler(_handleNativeMethodCall);
     RingtoneService().onNativeEndCall = endCall;
     RingtoneService().onNativeRejectCall = rejectCall;
+    RingtoneService().onNativeAppClosed = disconnect;
   }
 
   void _log(String msg, {Object? data}) {

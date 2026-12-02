@@ -14,6 +14,7 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
 import android.view.WindowManager
+import androidx.core.view.WindowCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -50,9 +51,18 @@ class MainActivity : FlutterActivity() {
                 Log.e(TAG, "Error invoking nativeRejectCall: $e")
             }
         }
+
+        fun appTaskRemovedFromNative() {
+            try {
+                methodChannel?.invokeMethod("nativeAppClosed", null)
+            } catch (e: Exception) {
+                Log.e(TAG, "Error invoking nativeAppClosed: $e")
+            }
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         super.onCreate(savedInstanceState)
         isAlive = true
         isInForeground = true

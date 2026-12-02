@@ -16,6 +16,7 @@ class RingtoneService {
   static bool _channelCreated = false;
   VoidCallback? onNativeEndCall;
   VoidCallback? onNativeRejectCall;
+  VoidCallback? onNativeAppClosed;
   void Function(String number, String callerName)? onIncomingPushIntent;
 
   void _initMethodCallHandler() {
@@ -27,6 +28,9 @@ class RingtoneService {
         } else if (call.method == 'nativeRejectCall') {
           debugPrint('[RingtoneService] Received nativeRejectCall from notification');
           onNativeRejectCall?.call();
+        } else if (call.method == 'nativeAppClosed') {
+          debugPrint('[RingtoneService] Received nativeAppClosed — disconnecting SIP for FCM push');
+          onNativeAppClosed?.call();
         } else if (call.method == 'onIncomingPushIntent') {
           final args = call.arguments;
           if (args is Map) {
